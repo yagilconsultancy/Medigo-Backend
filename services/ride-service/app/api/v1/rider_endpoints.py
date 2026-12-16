@@ -68,10 +68,10 @@ async def get_rider_history_overview(
     status: str | None = None,
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
-    user: UserClaims = Depends(require_role([UserRole.RIDER, UserRole.FACILITY])),
+    user: UserClaims = Depends(require_role([UserRole.RIDER, UserRole.FACILITY, UserRole.ADMIN])),
     service: RideService = Depends(_get_ride_service),
 ):
-    """Get rider history summary and a filtered ride list."""
+    """Get the rides this user booked: summary and a filtered list."""
     offset = (page - 1) * limit
     data = await service.get_rider_history_overview(user.id, status, offset, limit)
 

@@ -25,7 +25,7 @@
             <div class="receipt-row"><strong>Ride date:</strong> {{ ride_date }}</div>
             <div class="receipt-row"><strong>Pickup:</strong> {{ pickup_address }}</div>
             <div class="receipt-row"><strong>Destination:</strong> {{ destination_address }}</div>
-            <div class="receipt-row"><strong>Payment method:</strong> {{ payment_method_type }} ending in {{ payment_method_last_four }}</div>
+            <div class="receipt-row"><strong>Payment method:</strong> {{ payment_method_type }}{% if payment_method_last_four != 'N/A' %} ending in {{ payment_method_last_four }}{% endif %}</div>
             <div class="receipt-row"><strong>Payment status:</strong> Paid</div>
             <div class="receipt-row"><strong>Processed at:</strong> {{ paid_at }}</div>
             <div class="total">Total: {{ currency }} {{ total_fare }}</div>

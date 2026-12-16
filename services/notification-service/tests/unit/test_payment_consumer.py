@@ -84,6 +84,11 @@ class _DummySessionFactory:
         return False
 
 
+class _NoPassengerEmail:
+    async def get_passenger_contact(self, ride_id):
+        return None
+
+
 @pytest.mark.asyncio
 async def test_payment_completed_sends_receipt_email(monkeypatch):
     notifications: list[dict] = []
@@ -130,6 +135,7 @@ async def test_payment_completed_sends_receipt_email(monkeypatch):
     monkeypatch.setattr(consumers, "UserServiceClient", lambda base_url: DummyUserClient())
     monkeypatch.setattr(consumers, "PaymentServiceClient", lambda base_url: DummyPaymentClient())
     monkeypatch.setattr(consumers, "send_payment_receipt_email", dummy_send_payment_receipt_email)
+    monkeypatch.setattr(consumers, "RideServiceClient", lambda base_url: _NoPassengerEmail())
 
     consumer = consumers.PaymentEventConsumer(object(), _DummySessionFactory())
     envelope = EventEnvelope(
@@ -184,6 +190,7 @@ async def test_payment_completed_skips_receipt_email_when_disabled(monkeypatch):
     monkeypatch.setattr(consumers, "UserServiceClient", lambda base_url: DummyUserClient())
     monkeypatch.setattr(consumers, "PaymentServiceClient", lambda base_url: DummyPaymentClient())
     monkeypatch.setattr(consumers, "send_payment_receipt_email", dummy_send_payment_receipt_email)
+    monkeypatch.setattr(consumers, "RideServiceClient", lambda base_url: _NoPassengerEmail())
 
     consumer = consumers.PaymentEventConsumer(object(), _DummySessionFactory())
     envelope = EventEnvelope(

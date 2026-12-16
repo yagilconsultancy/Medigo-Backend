@@ -8,6 +8,7 @@ from app.repositories.message_repo import MessageRepository
 from app.repositories.notification_repo import NotificationRepository
 from app.repositories.reaction_repo import ReactionRepository
 from app.clients.payment_service_client import PaymentServiceClient
+from app.clients.ride_service_client import RideServiceClient, passenger_contact
 from app.services.chat_service import ChatService
 from app.clients.user_service_client import UserServiceClient
 from app.config import settings
@@ -161,6 +162,7 @@ class RideEventConsumer(BaseEventConsumer):
         super().__init__(broker)
         self.session_factory = session_factory
         self.user_client = UserServiceClient(settings.USER_SERVICE_URL)
+        self.ride_client = RideServiceClient(settings.RIDE_SERVICE_URL)
         self._status_by_event = {
             RoutingKeys.RIDE_CONFIRMED: RideStatus.CONFIRMED,
             RoutingKeys.RIDE_DRIVER_ASSIGNED: RideStatus.DRIVER_ASSIGNED,
@@ -198,8 +200,13 @@ class RideEventConsumer(BaseEventConsumer):
         body: str,
         data: dict,
         ride_details: dict | None = None,
+        email_to: dict | None = None,
     ) -> None:
-        """Send both push notification and email."""
+        """Send the push notification to the account, and the email.
+
+        The email goes to ``email_to`` when given (the passenger's own address),
+        otherwise to the account's address.
+        """
         # Create in-app push notification
         await svc.create_notification(
             user_id=user_id,
@@ -210,7 +217,7 @@ class RideEventConsumer(BaseEventConsumer):
         )
 
         # Send email notification
-        user_info = await self.user_client.get_user_email(user_id)
+        user_info = email_to or await self.user_client.get_user_email(user_id)
         if user_info and user_info.get("email"):
             await send_ride_notification_email(
                 to=user_info["email"],
@@ -282,6 +289,12 @@ class RideEventConsumer(BaseEventConsumer):
                         body="Your ride request has been received and is awaiting approval.",
                         data={"ride_id": str(payload.ride_id), "screen": "ride_detail"},
                         ride_details=ride_details,
+                        # From the event: the new ride may not be committed yet.
+                        email_to=passenger_contact(
+                            payload.passenger_email,
+                            payload.passenger_first_name,
+                            payload.passenger_last_name,
+                        ),
                     )
                     # Notify the ops team so the booking gets reviewed
                     await self._send_admin_booking_alert(payload)
@@ -300,6 +313,7 @@ class RideEventConsumer(BaseEventConsumer):
                     await self._send_notification(
                         svc=svc,
                         user_id=UUID(str(rider_id)),
+                        email_to=await self.ride_client.get_passenger_contact(ride_id),
                         title="Booking Updated",
                         body="Your booking details have been updated by our team.",
                         data={"ride_id": str(ride_id), "screen": "ride_detail"},
@@ -374,6 +388,9 @@ class RideEventConsumer(BaseEventConsumer):
                     await self._send_notification(
                         svc=svc,
                         user_id=payload.rider_id,
+                        email_to=await self.ride_client.get_passenger_contact(
+                            payload.ride_id
+                        ),
                         title="Ride Confirmed",
                         body="Your ride has been confirmed and is being processed.",
                         data={"ride_id": str(payload.ride_id), "screen": "ride_detail"},
@@ -398,6 +415,9 @@ class RideEventConsumer(BaseEventConsumer):
                     await self._send_notification(
                         svc=svc,
                         user_id=payload.rider_id,
+                        email_to=await self.ride_client.get_passenger_contact(
+                            payload.ride_id
+                        ),
                         title="Driver Assigned",
                         body=(
                             f"{driver_name} has been assigned to your ride."
@@ -431,6 +451,9 @@ class RideEventConsumer(BaseEventConsumer):
                     await self._send_notification(
                         svc=svc,
                         user_id=payload.rider_id,
+                        email_to=await self.ride_client.get_passenger_contact(
+                            payload.ride_id
+                        ),
                         title="Driver En Route",
                         body="Your driver is on the way to pick you up.",
                         data={"ride_id": str(payload.ride_id), "screen": "ride_tracking"},
@@ -444,6 +467,9 @@ class RideEventConsumer(BaseEventConsumer):
                     await self._send_notification(
                         svc=svc,
                         user_id=payload.rider_id,
+                        email_to=await self.ride_client.get_passenger_contact(
+                            payload.ride_id
+                        ),
                         title="Driver Arrived",
                         body="Your driver has arrived at the pickup location.",
                         data={"ride_id": str(payload.ride_id), "screen": "ride_tracking"},
@@ -458,6 +484,9 @@ class RideEventConsumer(BaseEventConsumer):
                     await self._send_notification(
                         svc=svc,
                         user_id=payload.rider_id,
+                        email_to=await self.ride_client.get_passenger_contact(
+                            payload.ride_id
+                        ),
                         title="Ride Started",
                         body="Your ride is now in progress.",
                         data={"ride_id": str(payload.ride_id), "screen": "ride_tracking"},
@@ -481,6 +510,9 @@ class RideEventConsumer(BaseEventConsumer):
                     await self._send_notification(
                         svc=svc,
                         user_id=payload.rider_id,
+                        email_to=await self.ride_client.get_passenger_contact(
+                            payload.ride_id
+                        ),
                         title="Ride Completed",
                         body="Your ride has been completed. Please rate your experience.",
                         data={"ride_id": str(payload.ride_id), "screen": "ride_rating"},
@@ -504,6 +536,9 @@ class RideEventConsumer(BaseEventConsumer):
                     await self._send_notification(
                         svc=svc,
                         user_id=payload.rider_id,
+                        email_to=await self.ride_client.get_passenger_contact(
+                            payload.ride_id
+                        ),
                         title="Ride Cancelled",
                         body="Your ride has been cancelled.",
                         data={"ride_id": str(payload.ride_id), "screen": "ride_history"},
@@ -527,6 +562,9 @@ class RideEventConsumer(BaseEventConsumer):
                     await self._send_notification(
                         svc=svc,
                         user_id=payload.rider_id,
+                        email_to=await self.ride_client.get_passenger_contact(
+                            payload.ride_id
+                        ),
                         title="Ride Marked as No-Show",
                         body="Your ride was marked as a no-show. Please contact support if this is incorrect.",
                         data={"ride_id": str(payload.ride_id), "screen": "support"},
@@ -566,6 +604,7 @@ class PaymentEventConsumer(BaseEventConsumer):
         self.session_factory = session_factory
         self.user_client = UserServiceClient(settings.USER_SERVICE_URL)
         self.payment_client = PaymentServiceClient(settings.PAYMENT_SERVICE_URL)
+        self.ride_client = RideServiceClient(settings.RIDE_SERVICE_URL)
 
     async def handle(self, envelope: EventEnvelope) -> None:
         async with self.session_factory() as session:
@@ -585,14 +624,21 @@ class PaymentEventConsumer(BaseEventConsumer):
                             "screen": "payment_receipt",
                         },
                     )
+                    passenger = await self.ride_client.get_passenger_contact(
+                        payload.ride_id
+                    )
                     user_settings = await self.user_client.get_user_settings(payload.user_id)
-                    if user_settings and user_settings.get("email_ride_receipts") is False:
+                    # The setting belongs to the account, so it does not silence
+                    # a receipt that goes to the passenger.
+                    if not passenger and user_settings and user_settings.get("email_ride_receipts") is False:
                         logger.info(
                             "Skipping receipt email for user %s because email_ride_receipts is disabled",
                             payload.user_id,
                         )
                     else:
-                        user_info = await self.user_client.get_user_email(payload.user_id)
+                        user_info = passenger or await self.user_client.get_user_email(
+                            payload.user_id
+                        )
                         if user_info and user_info.get("email"):
                             receipt = await self.payment_client.get_receipt(
                                 payload.ride_id,
@@ -609,6 +655,13 @@ class PaymentEventConsumer(BaseEventConsumer):
                                 "payment_method_last_four": "",
                                 "paid_at": None,
                             }
+                            if passenger:
+                                # These describe the booking account's saved card.
+                                receipt_data = {
+                                    **receipt_data,
+                                    "payment_method_type": "",
+                                    "payment_method_last_four": "",
+                                }
                             await send_payment_receipt_email(
                                 to=user_info["email"],
                                 name=user_info["name"],
