@@ -201,6 +201,7 @@ class RideCreatedPayload(BaseModel):
     passenger_first_name: str | None = None
     passenger_last_name: str | None = None
     passenger_phone: str | None = None
+    passenger_email: str | None = None
     mobility_level: str | None = None
     assistance_level: str | None = None
     estimated_distance_miles: float | None = None

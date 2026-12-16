@@ -1,7 +1,7 @@
 from datetime import date, datetime, time
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, EmailStr, Field
 
 from mediride_common.schemas.enums import (
     RideType,
@@ -28,6 +28,8 @@ class CreateRideRequest(BaseModel):
     passenger_first_name: str | None = Field(None, min_length=1, max_length=100)
     passenger_last_name: str | None = Field(None, min_length=1, max_length=100)
     passenger_phone: str | None = Field(None, min_length=7, max_length=20)
+    # Request only. Not in RideResponse, which drivers also receive.
+    passenger_email: EmailStr | None = None
     visit_type: str | None = None
     appointment_time: datetime | None = None
     facility_name: str | None = None

@@ -90,6 +90,8 @@ class Ride(Base):
     passenger_first_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
     passenger_last_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
     passenger_phone: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    # Where ride emails and the receipt go. Empty means the booking account's email.
+    passenger_email: Mapped[str | None] = mapped_column(String(255), nullable=True)
     mobility_level: Mapped[str | None] = mapped_column(String(30), nullable=True)
     assistance_level: Mapped[str | None] = mapped_column(String(30), nullable=True)
 
