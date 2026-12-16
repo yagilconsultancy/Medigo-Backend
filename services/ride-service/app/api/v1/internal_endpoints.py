@@ -100,6 +100,8 @@ async def get_ride_internal(
     data["pickup_at"] = ride.pickup_at.isoformat() if ride.pickup_at else None
     data["pickup_address"] = ride.pickup_address
     data["destination_address"] = ride.destination_address
+    # Internal only: notification-service sends the ride emails here.
+    data["passenger_email"] = ride.passenger_email
 
     return data
 

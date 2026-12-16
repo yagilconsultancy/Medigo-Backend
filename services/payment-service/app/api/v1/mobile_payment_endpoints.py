@@ -35,9 +35,14 @@ def _get_mobile_payment_service(
 @router.post("/payment-intent", response_model=StandardResponse[MobilePaymentIntentResponse])
 async def create_mobile_payment_intent(
     body: CreateMobilePaymentIntentRequest,
-    user: UserClaims = Depends(require_role([UserRole.DRIVER, UserRole.RIDER, UserRole.FACILITY])),  # ownership is checked in the service
+    user: UserClaims = Depends(
+        require_role([UserRole.DRIVER, UserRole.RIDER, UserRole.FACILITY, UserRole.ADMIN])
+    ),  # ownership is checked in the service
     service: MobilePaymentService = Depends(_get_mobile_payment_service),
 ):
+    # Staff book for many patients. Never keep a patient's card on the staff
+    # member's own Stripe customer.
+    setup_future_usage = None if user.role == UserRole.ADMIN else body.setup_future_usage
     payment_intent = await service.create_payment_intent(
         user_id=user.id,
         email=user.email,
@@ -47,7 +52,7 @@ async def create_mobile_payment_intent(
         order_id=body.order_id,
         metadata=body.metadata,
         customer_session_api_version=body.customer_session_api_version,
-        setup_future_usage=body.setup_future_usage,
+        setup_future_usage=setup_future_usage,
     )
     return StandardResponse(
         data=payment_intent,

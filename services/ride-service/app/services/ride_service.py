@@ -240,6 +240,7 @@ class RideService:
                 passenger_first_name=ride.passenger_first_name,
                 passenger_last_name=ride.passenger_last_name,
                 passenger_phone=ride.passenger_phone,
+                passenger_email=ride.passenger_email,
                 mobility_level=ride.mobility_level,
                 assistance_level=ride.assistance_level,
                 estimated_distance_miles=(
@@ -962,6 +963,7 @@ class RideService:
             "passenger_first_name": original.passenger_first_name,
             "passenger_last_name": original.passenger_last_name,
             "passenger_phone": original.passenger_phone,
+            "passenger_email": original.passenger_email,
             "mobility_level": original.mobility_level,
             "assistance_level": original.assistance_level,
             "use_highway_407": original.use_highway_407,

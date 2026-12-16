@@ -11,6 +11,7 @@ class NotificationSettings(BaseServiceSettings):
     # Internal service URLs
     USER_SERVICE_URL: str = "http://user-service:8002"
     PAYMENT_SERVICE_URL: str = "http://payment-service:8005"
+    RIDE_SERVICE_URL: str = "http://ride-service:8003"
 
     # AWS SES (legacy)
     AWS_REGION: str = "us-east-1"
