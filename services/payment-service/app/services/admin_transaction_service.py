@@ -6,6 +6,8 @@ from app.clients.ride_service_client import RideServiceClient
 from app.clients.user_service_client import UserServiceClient
 from app.repositories.admin_transaction_repo import AdminTransactionRepository
 from app.repositories.fare_repo import FareBreakdownRepository
+from app.services.booking_client_lookup import clients_by_ride
+from mediride_common.utils import booking_client
 
 logger = logging.getLogger(__name__)
 
@@ -117,10 +119,15 @@ class AdminTransactionService:
 
         await asyncio.gather(*[_fetch_user(uid) for uid in driver_ids])
 
+        clients = await clients_by_ride(
+            self.ride_client,
+            {tx.ride_id: user_map.get(str(tx.user_id)) for tx in transactions if tx.ride_id},
+        )
+
         # Build response
         items = []
         for tx in transactions:
-            user_profile = user_map.get(str(tx.user_id), {})
+            user_profile = clients.get(tx.ride_id) or user_map.get(str(tx.user_id), {})
             rider_name = f"{user_profile.get('first_name', '')} {user_profile.get('last_name', '')}".strip() or "Unknown"
 
             driver_name = None
@@ -183,6 +190,11 @@ class AdminTransactionService:
         pm = await self.tx_repo.get_payment_method_for_user(tx.user_id)
 
         # Build names
+        rider_profile = booking_client(
+            rider_profile,
+            (ride_data or {}).get("passenger_first_name"),
+            (ride_data or {}).get("passenger_last_name"),
+        )
         rider_name = "Unknown"
         if rider_profile:
             rider_name = f"{rider_profile.get('first_name', '')} {rider_profile.get('last_name', '')}".strip() or "Unknown"

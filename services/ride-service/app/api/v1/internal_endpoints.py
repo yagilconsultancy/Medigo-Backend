@@ -13,7 +13,7 @@ from sqlalchemy import func, select
 from app.dependencies import get_db
 from app.models.ride import Ride
 from app.models.ride_rating import RideRating
-from app.repositories.ride_repo import RideRepository
+from app.repositories.ride_repo import RideRepository, RiderRef
 from app.schemas.ride import RideResponse
 
 logger = logging.getLogger(__name__)
@@ -52,6 +52,8 @@ async def get_active_rides_internal(
                 "estimated_duration_minutes": r.estimated_duration_minutes,
                 "special_instructions": r.special_instructions,
                 "mobility_level": r.mobility_level,
+                "passenger_first_name": r.passenger_first_name,
+                "passenger_last_name": r.passenger_last_name,
                 "scheduled_at": r.scheduled_at.isoformat() if r.scheduled_at else None,
                 "pickup_at": r.pickup_at.isoformat() if r.pickup_at else None,
             }
@@ -219,23 +221,38 @@ async def get_rider_stats_internal(
     return stats
 
 
-@router.get("/riders/{rider_id}/rides")
+class RiderRefBody(BaseModel):
+    rider_id: UUID
+    email: str | None = None
+
+    def to_ref(self) -> RiderRef:
+        return RiderRef(self.rider_id, self.email)
+
+
+class RiderRidesRequest(BaseModel):
+    rider: RiderRefBody
+    admin_ids: List[UUID] = []
+    page: int = 1
+    limit: int = 20
+
+
+@router.post("/riders/rides")
 async def get_rider_rides_internal(
-    rider_id: UUID,
-    page: int = 1,
-    limit: int = 20,
+    body: RiderRidesRequest,
     _service: str = Depends(_require_internal_service),
     session: AsyncSession = Depends(get_db),
 ):
-    """Get rider completed ride history. Called by user-service for admin rider detail."""
+    """Get rider ride history (approved bookings). Called by user-service for admin rider detail."""
     repo = RideRepository(session)
-    offset = (page - 1) * limit
-    rides, total = await repo.get_rider_completed_rides(rider_id, offset, limit)
+    offset = (body.page - 1) * body.limit
+    rides, total = await repo.get_rider_booked_rides(
+        body.rider.to_ref(), body.admin_ids, offset, body.limit
+    )
     return {
         "rides": [
             {
                 "ride_id": str(r.id),
-                "date": r.dropoff_at.isoformat() if r.dropoff_at else None,
+                "date": (r.dropoff_at or r.scheduled_at).isoformat(),
                 "pickup": r.pickup_address,
                 "destination": r.destination_address,
                 "status": r.status,
@@ -248,7 +265,8 @@ async def get_rider_rides_internal(
 
 
 class BatchRiderActivityRequest(BaseModel):
-    rider_ids: List[UUID]
+    riders: List[RiderRefBody]
+    admin_ids: List[UUID] = []
 
 
 @router.post("/riders/batch-activity")
@@ -259,7 +277,9 @@ async def get_batch_rider_activity_internal(
 ):
     """Batch rider activity metrics. Called by user-service for admin rider activity page."""
     repo = RideRepository(session)
-    result = await repo.get_batch_rider_activity(body.rider_ids)
+    result = await repo.get_batch_rider_activity(
+        [r.to_ref() for r in body.riders], body.admin_ids
+    )
     return result
 
 

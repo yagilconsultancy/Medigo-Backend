@@ -1,14 +1,26 @@
 import uuid
+from collections.abc import Collection
 from datetime import datetime, timezone
 from uuid import UUID
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import case, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.rider_kyc import RiderKYC
 from app.models.user import User
 from app.repositories.user_repo import user_search_filter
 from mediride_common.schemas.enums import KYCStatus
+
+
+def effective_kyc_status(stored: str | None, is_repeat_rider: bool) -> str:
+    """KYC as shown to staff.
+
+    A rider with more than one approved booking counts as verified without
+    uploading ID, unless an admin has rejected them.
+    """
+    if is_repeat_rider and stored != KYCStatus.REJECTED:
+        return KYCStatus.VERIFIED
+    return stored or KYCStatus.NOT_STARTED
 
 
 class AdminRiderRepository:
@@ -63,6 +75,7 @@ class AdminRiderRepository:
         sort_by: str = "created_at",
         offset: int = 0,
         limit: int = 20,
+        repeat_rider_ids: Collection[UUID] = (),
     ) -> tuple[list[dict], int]:
         query = select(User).where(User.role == "rider", User.deleted_at.is_(None))
 
@@ -70,26 +83,21 @@ class AdminRiderRepository:
             query = query.where(user_search_filter(search))
 
         if kyc_status:
-            if kyc_status == KYCStatus.NOT_STARTED:
-                # Riders with no rider_kyc row have not started verification.
-                query = query.where(
-                    or_(
-                        User.id.notin_(select(RiderKYC.user_id)),
-                        User.id.in_(
-                            select(RiderKYC.user_id).where(
-                                RiderKYC.kyc_status == KYCStatus.NOT_STARTED
-                            )
-                        ),
-                    )
+            # Same rule as effective_kyc_status, in SQL so paging stays correct.
+            stored = func.coalesce(
+                select(RiderKYC.kyc_status)
+                .where(RiderKYC.user_id == User.id)
+                .scalar_subquery(),
+                KYCStatus.NOT_STARTED.value,
+            )
+            query = query.where(
+                case(
+                    (stored == KYCStatus.REJECTED.value, stored),
+                    (User.id.in_(repeat_rider_ids), KYCStatus.VERIFIED.value),
+                    else_=stored,
                 )
-            else:
-                query = query.where(
-                    User.id.in_(
-                        select(RiderKYC.user_id).where(
-                            RiderKYC.kyc_status == kyc_status
-                        )
-                    )
-                )
+                == kyc_status
+            )
 
         if status == "active":
             query = query.where(User.is_active.is_(True), User.suspended_at.is_(None))
@@ -123,8 +131,9 @@ class AdminRiderRepository:
                 "avatar_url": user.avatar_url,
                 "joined_at": user.created_at,
                 "status": self._compute_status(user),
-                "kyc_status": (
-                    user.kyc.kyc_status if user.kyc else KYCStatus.NOT_STARTED
+                "kyc_status": effective_kyc_status(
+                    user.kyc.kyc_status if user.kyc else None,
+                    user.id in repeat_rider_ids,
                 ),
             })
 
@@ -178,9 +187,36 @@ class AdminRiderRepository:
             "kyc": user.kyc or {"kyc_status": KYCStatus.NOT_STARTED},
         }
 
-    async def get_rider_ids(self, offset: int = 0, limit: int = 20) -> tuple[list[dict], int]:
-        """Get rider basic info for activity page."""
+    async def get_rider_directory(self) -> tuple[list[dict], list[UUID]]:
+        """Every rider with their email, plus the admin account ids.
+
+        Lets rides an admin booked be matched to the client by email. Emails are
+        not unique (each guest booking adds a rider), so only one rider keeps
+        each email: a registered account before a guest, then the oldest.
+        """
+        result = await self.session.execute(
+            select(User.id, User.email)
+            .where(User.role == "rider", User.deleted_at.is_(None))
+            .order_by(User.is_guest, User.created_at, User.id)
+        )
+        riders, seen = [], set()
+        for rider_id, email in result.all():
+            email = email.strip().lower() if email else None
+            riders.append(
+                {"rider_id": str(rider_id), "email": None if email in seen else email}
+            )
+            seen.add(email)
+
+        admins = await self.session.execute(select(User.id).where(User.role == "admin"))
+        return riders, list(admins.scalars().all())
+
+    async def get_rider_ids(
+        self, offset: int = 0, limit: int = 20, search: str | None = None
+    ) -> tuple[list[dict], int]:
+        """Get rider basic info for the activity and profile pages."""
         query = select(User).where(User.role == "rider", User.deleted_at.is_(None))
+        if search:
+            query = query.where(user_search_filter(search))
 
         count_result = await self.session.execute(
             select(func.count()).select_from(query.subquery())

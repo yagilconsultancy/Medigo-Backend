@@ -65,6 +65,9 @@ class AdminBookingRepository:
                 cast(Ride.id, String).ilike(pattern),
                 Ride.passenger_first_name.ilike(pattern),
                 Ride.passenger_last_name.ilike(pattern),
+                func.concat_ws(
+                    " ", Ride.passenger_first_name, Ride.passenger_last_name
+                ).ilike(pattern),
                 Ride.passenger_phone.ilike(pattern),
             ]
             # rider_name is enriched from user-service after this query, so the
@@ -80,7 +83,14 @@ class AdminBookingRepository:
         total = count_result.scalar_one()
 
         result = await self.session.execute(
-            base_query.offset(offset).limit(limit).order_by(desc(Ride.created_at))
+            base_query.order_by(
+                # Latest trip date first; the rest keeps pages stable on ties.
+                desc(Ride.scheduled_at),
+                desc(Ride.created_at),
+                desc(Ride.id),
+            )
+            .offset(offset)
+            .limit(limit)
         )
         return list(result.scalars().all()), total
 

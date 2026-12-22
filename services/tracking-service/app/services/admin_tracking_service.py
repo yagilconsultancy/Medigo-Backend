@@ -14,7 +14,7 @@ from app.schemas.admin_tracking import (
     LocationPoint,
 )
 from mediride_common.schemas.enums import TrackingSessionStatus
-from mediride_common.utils import utc_now
+from mediride_common.utils import booking_client, utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -228,6 +228,11 @@ class AdminTrackingService:
         vehicle_str = " ".join(p for p in vehicle_parts if p) or None
 
         # Build rider name from first_name and last_name
+        rider = booking_client(
+            rider,
+            ride_data.get("passenger_first_name"),
+            ride_data.get("passenger_last_name"),
+        )
         rider_name_parts = [
             rider.get("first_name", ""),
             rider.get("last_name", ""),

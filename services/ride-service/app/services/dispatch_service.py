@@ -22,6 +22,7 @@ from app.schemas.dispatch import (
 )
 from mediride_common.events.constants import Exchanges, RoutingKeys
 from mediride_common.events.publisher import EventPublisher
+from mediride_common.utils import booking_client
 
 logger = logging.getLogger(__name__)
 
@@ -52,11 +53,7 @@ class DispatchService:
             try:
                 riders_data = await self.user_client.batch_get_users(rider_ids)
                 rider_details = {
-                    UUID(u["id"]): {
-                        "name": f"{u.get('first_name', '')} {u.get('last_name', '')}".strip(),
-                        "role": u.get("role"),
-                    }
-                    for u in riders_data if u.get("id")
+                    UUID(u["id"]): u for u in riders_data if u.get("id")
                 }
             except Exception as e:
                 logger.error(f"Failed to fetch rider names: {e}")
@@ -64,6 +61,9 @@ class DispatchService:
         unassigned_rides = []
         for r in rides:
             rider_info = rider_details.get(r.rider_id, {})
+            client = booking_client(
+                rider_info, r.passenger_first_name, r.passenger_last_name
+            )
             patient_name = None
             if r.passenger_first_name or r.passenger_last_name:
                 patient_name = f"{r.passenger_first_name or ''} {r.passenger_last_name or ''}".strip()
@@ -72,7 +72,11 @@ class DispatchService:
                 UnassignedRideItem(
                     ride_id=r.id,
                     booking_number=f"BK-{str(r.id)[:8].upper()}",
-                    rider_name=rider_info.get("name", f"Rider {str(r.rider_id)[:8]}"),
+                    rider_name=(
+                        f"{client.get('first_name', '')} {client.get('last_name', '')}".strip()
+                        if client
+                        else f"Rider {str(r.rider_id)[:8]}"
+                    ),
                     ride_type=r.ride_type,
                     pickup_address=r.pickup_address,
                     destination_address=r.destination_address,
@@ -143,11 +147,7 @@ class DispatchService:
             try:
                 riders_data = await self.user_client.batch_get_users(rider_ids)
                 rider_details = {
-                    UUID(u["id"]): {
-                        "name": f"{u.get('first_name', '')} {u.get('last_name', '')}".strip(),
-                        "role": u.get("role"),
-                    }
-                    for u in riders_data if u.get("id")
+                    UUID(u["id"]): u for u in riders_data if u.get("id")
                 }
             except Exception as e:
                 logger.error(f"Failed to fetch rider names: {e}")
@@ -155,6 +155,9 @@ class DispatchService:
         items = []
         for r in rides:
             rider_info = rider_details.get(r.rider_id, {})
+            client = booking_client(
+                rider_info, r.passenger_first_name, r.passenger_last_name
+            )
             patient_name = None
             if r.passenger_first_name or r.passenger_last_name:
                 patient_name = f"{r.passenger_first_name or ''} {r.passenger_last_name or ''}".strip()
@@ -163,7 +166,11 @@ class DispatchService:
                 UnassignedRideItem(
                     ride_id=r.id,
                     booking_number=f"BK-{str(r.id)[:8].upper()}",
-                    rider_name=rider_info.get("name", f"Rider {str(r.rider_id)[:8]}"),
+                    rider_name=(
+                        f"{client.get('first_name', '')} {client.get('last_name', '')}".strip()
+                        if client
+                        else f"Rider {str(r.rider_id)[:8]}"
+                    ),
                     ride_type=r.ride_type,
                     pickup_address=r.pickup_address,
                     destination_address=r.destination_address,
@@ -249,7 +256,11 @@ class DispatchService:
         # Build response
         active_trips = []
         for ride in rides:
-            rider = rider_details.get(ride.rider_id, {})
+            rider = booking_client(
+                rider_details.get(ride.rider_id, {}),
+                ride.passenger_first_name,
+                ride.passenger_last_name,
+            )
             driver = driver_details.get(ride.driver_id, {}) if ride.driver_id else {}
 
             rider_name = f"{rider.get('first_name', '')} {rider.get('last_name', '')}".strip() or "Unknown"

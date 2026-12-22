@@ -36,7 +36,12 @@ from mediride_common.schemas.enums import (
     TripType,
     UserRole,
 )
-from mediride_common.utils import haversine_distance_meters, normalize_to_utc, utc_now
+from mediride_common.utils import (
+    booking_client,
+    haversine_distance_meters,
+    normalize_to_utc,
+    utc_now,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -405,7 +410,11 @@ class RideService:
         ride = await self.get_ride(ride_id)
 
         # Enrich with rider info
-        rider_info = await self.user_client.get_user_profile(ride.rider_id)
+        rider_info = booking_client(
+            await self.user_client.get_user_profile(ride.rider_id),
+            ride.passenger_first_name,
+            ride.passenger_last_name,
+        )
         rider_name = "Unknown"
         rider_rating = None
         rider_trip_count = 0
