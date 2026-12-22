@@ -84,21 +84,28 @@ class PaymentServiceClient:
 
     # --- Rider methods ---
 
-    async def get_rider_spending(self, rider_id: UUID) -> dict | None:
+    async def get_batch_rider_spending(
+        self, riders: dict[str, list[str]], admin_ids: list[UUID]
+    ) -> dict | None:
+        """Paid less refunded per rider id. None when payment-service is unavailable."""
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.get(
-                    f"{self.base_url}/internal/riders/{rider_id}/spending",
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.post(
+                    f"{self.base_url}/internal/riders/batch-spending",
+                    json={
+                        "riders": riders,
+                        "admin_ids": [str(aid) for aid in admin_ids],
+                    },
                     headers=internal_headers("user-service"),
                 )
                 if resp.status_code == 200:
                     return resp.json()
                 logger.warning(
-                    f"Payment service rider spending returned {resp.status_code}"
+                    f"Payment service batch rider spending returned {resp.status_code}"
                 )
                 return None
         except httpx.RequestError as e:
-            logger.error(f"Payment service rider spending error: {e}")
+            logger.error(f"Payment service batch rider spending error: {e}")
             return None
 
     async def get_rider_payment_methods(self, rider_id: UUID) -> list[dict]:

@@ -14,7 +14,6 @@ from app.config import settings
 from app.dependencies import get_db, get_stripe_client, get_publisher
 from app.models.fare_breakdown import FareBreakdown
 from app.models.payment_method import PaymentMethod
-from app.models.transaction import Transaction
 from app.repositories.dialysis_rate_plan_repo import DialysisRatePlanRepository
 from app.repositories.earnings_period_repo import EarningsPeriodRepository
 from app.repositories.earnings_repo import EarningsRepository
@@ -375,35 +374,24 @@ async def fleet_earnings_breakdown(
 # --- Rider Endpoints (for admin rider management) ---
 
 
-@router.get(
-    "/internal/riders/{rider_id}/spending",
+class BatchRiderSpendingRequest(BaseModel):
+    # Rider id -> rides an admin booked and paid for on their behalf.
+    riders: dict[UUID, list[UUID]]
+    admin_ids: list[UUID] = []
+
+
+@router.post(
+    "/internal/riders/batch-spending",
     dependencies=[Depends(_verify_internal)],
 )
-async def get_rider_spending(
-    rider_id: UUID,
+async def get_batch_rider_spending(
+    body: BatchRiderSpendingRequest,
     session: AsyncSession = Depends(get_db),
 ):
-    """Rider spending summary. Called by user-service for admin rider detail."""
-    result = await session.execute(
-        select(
-            func.count().label("trip_count"),
-            func.coalesce(func.sum(Transaction.amount), 0).label("total_spent"),
-        ).where(
-            Transaction.user_id == rider_id,
-            Transaction.transaction_type == "ride_payment",
-            Transaction.status == "completed",
-        )
+    """What each rider has paid, less refunds. Called by user-service for the back office."""
+    return await TransactionRepository(session).get_rider_spending(
+        body.riders, body.admin_ids
     )
-    row = result.one()
-    trip_count = row.trip_count
-    total_spent = float(row.total_spent)
-    avg_per_trip = round(total_spent / trip_count, 2) if trip_count > 0 else 0.0
-
-    return {
-        "total_spent": total_spent,
-        "avg_per_trip": avg_per_trip,
-        "trip_count": trip_count,
-    }
 
 
 @router.get(

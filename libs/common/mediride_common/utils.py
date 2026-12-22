@@ -68,3 +68,27 @@ def haversine_distance_meters(
     c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
     return R * c
+
+
+def booking_client(
+    account: dict | None,
+    first_name: str | None,
+    last_name: str | None,
+    phone: str | None = None,
+) -> dict | None:
+    """Who a booking is for, as staff should see it.
+
+    An admin books on behalf of a client, so the passenger details entered on
+    the booking replace the admin's own. Every other account is returned as is,
+    and so is an admin account when the booking carries no passenger name.
+    """
+    if not account or account.get("role") != "admin":
+        return account
+    if not (first_name or last_name):
+        return account
+    return {
+        **account,
+        "first_name": first_name or "",
+        "last_name": last_name or "",
+        "phone": phone,
+    }

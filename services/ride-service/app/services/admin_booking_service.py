@@ -30,9 +30,18 @@ from mediride_common.events.constants import Exchanges, RoutingKeys
 from mediride_common.events.schemas import RideNoteAddedPayload, RideUpdatedPayload
 from mediride_common.exceptions import NotFoundError, ValidationError
 from mediride_common.schemas.enums import RideStatus
-from mediride_common.utils import utc_now
+from mediride_common.utils import booking_client, utc_now
 
 logger = logging.getLogger(__name__)
+
+
+def _client_of(ride: Ride, account: dict | None) -> dict | None:
+    return booking_client(
+        account,
+        ride.passenger_first_name,
+        ride.passenger_last_name,
+        ride.passenger_phone,
+    )
 
 
 class AdminBookingService:
@@ -94,16 +103,14 @@ class AdminBookingService:
         if rider_ids:
             try:
                 riders_data = await self.user_client.batch_get_users(rider_ids)
-                rider_details = {
-                    UUID(u["id"]): f"{u.get('first_name', '')} {u.get('last_name', '')}".strip()
-                    for u in riders_data if u.get("id")
-                }
+                rider_details = {UUID(u["id"]): u for u in riders_data if u.get("id")}
             except Exception as e:
                 logger.error(f"Failed to fetch rider names: {e}")
 
         # Enrich rides with rider names
         enriched_rides = []
         for ride in rides:
+            client = _client_of(ride, rider_details.get(ride.rider_id))
             ride_dict = {
                 "id": ride.id,
                 "rider_id": ride.rider_id,
@@ -130,7 +137,11 @@ class AdminBookingService:
                 "highway_407_route": ride.highway_407_route,
                 "is_dialysis_trip": ride.is_dialysis_trip,
                 "created_at": ride.created_at,
-                "rider_name": rider_details.get(ride.rider_id, f"Rider {str(ride.rider_id)[:8]}"),
+                "rider_name": (
+                    f"{client.get('first_name', '')} {client.get('last_name', '')}".strip()
+                    if client
+                    else f"Rider {str(ride.rider_id)[:8]}"
+                ),
             }
             enriched_rides.append(ride_dict)
 
@@ -146,7 +157,9 @@ class AdminBookingService:
 
         # Enrich with rider info (HTTP calls can run concurrently)
         async def _enrich(ride: Ride) -> PendingBookingResponse:
-            profile = await self.user_client.get_user_profile(ride.rider_id)
+            profile = _client_of(
+                ride, await self.user_client.get_user_profile(ride.rider_id)
+            )
             rider_name = "Unknown"
             rider_phone = None
             if profile:
@@ -198,7 +211,7 @@ class AdminBookingService:
                 self.user_client.get_driver_profile(ride.driver_id) if ride.driver_id else _none(),
             )
 
-            rider_name = _extract_name(rider_profile)
+            rider_name = _extract_name(_client_of(ride, rider_profile))
             driver_name = _extract_name(driver_profile) if driver_profile else None
 
             # Fetch recurring ride info if applicable
@@ -252,7 +265,7 @@ class AdminBookingService:
             return CancelledTripResponse(
                 id=ride.id,
                 rider_id=ride.rider_id,
-                rider_name=_extract_name(rider_profile),
+                rider_name=_extract_name(_client_of(ride, rider_profile)),
                 pickup_address=ride.pickup_address,
                 destination_address=ride.destination_address,
                 scheduled_at=ride.scheduled_at,
@@ -292,6 +305,7 @@ class AdminBookingService:
         )
 
         # Build rider info
+        rider_profile = _client_of(ride, rider_profile)
         rider_name = _extract_name(rider_profile)
         rider_phone = rider_profile.get("phone") if rider_profile else None
         rider_rating = float(rider_profile.get("rating", 5.0)) if rider_profile else 5.0
