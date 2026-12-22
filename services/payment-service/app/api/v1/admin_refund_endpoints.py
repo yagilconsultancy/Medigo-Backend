@@ -3,6 +3,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.clients.ride_service_client import RideServiceClient
 from app.clients.stripe_client import StripeClient
 from app.clients.user_service_client import UserServiceClient
 from app.config import settings
@@ -38,6 +39,7 @@ def _get_service(
         stripe_client=stripe,
         user_client=UserServiceClient(settings.USER_SERVICE_URL),
         publisher=publisher,
+        ride_client=RideServiceClient(settings.RIDE_SERVICE_URL),
     )
 
 

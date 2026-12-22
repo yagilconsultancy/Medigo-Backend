@@ -30,7 +30,7 @@ from app.schemas.analytics import (
     TripVolumeTrendResponse,
 )
 from mediride_common.schemas.enums import RideStatus
-from mediride_common.utils import utc_now
+from mediride_common.utils import booking_client, utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -183,26 +183,13 @@ class AnalyticsService:
             if rider_id:
                 rider_ids.add(rider_id)
 
-        rider_name_map: dict[str, str] = {}
+        rider_by_id: dict[str, dict] = {}
         if rider_ids:
-            # Include rider IDs in the batch lookup (reuse existing name_by_id where possible)
-            missing_ids = [rid for rid in rider_ids if str(rid) not in name_by_id]
-            if missing_ids:
-                try:
-                    users = await self.user_client.batch_get_users(missing_ids)
-                    for user in users:
-                        uid = user.get("id")
-                        if uid:
-                            name = f"{user.get('first_name', '')} {user.get('last_name', '')}".strip()
-                            if name:
-                                rider_name_map[uid] = name
-                except Exception as exc:
-                    logger.error(f"Failed to resolve rider names: {exc}")
-            # Merge with existing name map
-            for rid in rider_ids:
-                rid_str = str(rid)
-                if rid_str in name_by_id:
-                    rider_name_map[rid_str] = name_by_id[rid_str]
+            try:
+                users = await self.user_client.batch_get_users(list(rider_ids))
+                rider_by_id = {u["id"]: u for u in users if u.get("id")}
+            except Exception as exc:
+                logger.error(f"Failed to resolve rider names: {exc}")
 
         activities = []
         for row in rows:
@@ -223,7 +210,13 @@ class AnalyticsService:
 
             # Resolve rider name
             rider_id = row.get("rider_id")
-            rider_name = rider_name_map.get(str(rider_id)) if rider_id else None
+            client = booking_client(
+                rider_by_id.get(str(rider_id)), passenger_first, passenger_last
+            ) or {}
+            rider_name = (
+                f"{client.get('first_name', '')} {client.get('last_name', '')}".strip()
+                or None
+            )
 
             activities.append(ActivityEntry(
                 id=row["id"],

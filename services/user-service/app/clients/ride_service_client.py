@@ -155,29 +155,19 @@ class RideServiceClient:
 
     # --- Rider methods ---
 
-    async def get_rider_stats(self, rider_id: UUID) -> dict | None:
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.get(
-                    f"{self.base_url}/internal/riders/{rider_id}/stats",
-                    headers=HEADERS,
-                )
-                if resp.status_code == 200:
-                    return resp.json()
-                logger.warning(f"Ride service rider stats returned {resp.status_code}")
-                return None
-        except httpx.RequestError as e:
-            logger.error(f"Ride service rider stats error: {e}")
-            return None
-
     async def get_rider_rides(
-        self, rider_id: UUID, page: int = 1, limit: int = 20
+        self, rider: dict, admin_ids: list[UUID], page: int = 1, limit: int = 20
     ) -> dict | None:
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.get(
-                    f"{self.base_url}/internal/riders/{rider_id}/rides",
-                    params={"page": page, "limit": limit},
+                resp = await client.post(
+                    f"{self.base_url}/internal/riders/rides",
+                    json={
+                        "rider": rider,
+                        "admin_ids": [str(aid) for aid in admin_ids],
+                        "page": page,
+                        "limit": limit,
+                    },
                     headers=HEADERS,
                 )
                 if resp.status_code == 200:
@@ -188,12 +178,17 @@ class RideServiceClient:
             logger.error(f"Ride service rider rides error: {e}")
             return None
 
-    async def get_batch_rider_activity(self, rider_ids: list[UUID]) -> dict | None:
+    async def get_batch_rider_activity(
+        self, riders: list[dict], admin_ids: list[UUID]
+    ) -> dict | None:
         try:
             async with httpx.AsyncClient(timeout=15.0) as client:
                 resp = await client.post(
                     f"{self.base_url}/internal/riders/batch-activity",
-                    json={"rider_ids": [str(rid) for rid in rider_ids]},
+                    json={
+                        "riders": riders,
+                        "admin_ids": [str(aid) for aid in admin_ids],
+                    },
                     headers=HEADERS,
                 )
                 if resp.status_code == 200:

@@ -3,12 +3,14 @@ import logging
 from datetime import datetime, timezone
 from uuid import UUID
 
+from app.clients.ride_service_client import RideServiceClient
 from app.clients.stripe_client import StripeClient
 from app.clients.user_service_client import UserServiceClient
 from app.models.refund_request import RefundRequest
 from app.models.transaction import Transaction
 from app.repositories.refund_request_repo import RefundRequestRepository
 from app.repositories.transaction_repo import TransactionRepository
+from app.services.booking_client_lookup import clients_by_ride
 from mediride_common.events.constants import Exchanges, RoutingKeys
 from mediride_common.events.publisher import EventPublisher
 
@@ -23,12 +25,14 @@ class AdminRefundService:
         stripe_client: StripeClient,
         user_client: UserServiceClient,
         publisher: EventPublisher,
+        ride_client: RideServiceClient | None = None,
     ):
         self.refund_repo = refund_repo
         self.tx_repo = tx_repo
         self.stripe = stripe_client
         self.user_client = user_client
         self.publisher = publisher
+        self.ride_client = ride_client
 
     async def get_refund_kpis(self) -> dict:
         return await self.refund_repo.get_kpis()
@@ -65,9 +69,14 @@ class AdminRefundService:
 
         await asyncio.gather(*[_fetch(uid) for uid in user_ids])
 
+        clients = await clients_by_ride(
+            self.ride_client,
+            {r.ride_id: user_map.get(str(r.rider_id)) for r in refunds if r.ride_id},
+        )
+
         items = []
         for r in refunds:
-            rider = user_map.get(str(r.rider_id), {})
+            rider = clients.get(r.ride_id) or user_map.get(str(r.rider_id), {})
             rider_name = f"{rider.get('first_name', '')} {rider.get('last_name', '')}".strip() or "Unknown"
 
             driver_name = None
@@ -102,6 +111,12 @@ class AdminRefundService:
             self.user_client.get_user_profile(refund.rider_id),
             self.user_client.get_user_profile(refund.driver_id) if refund.driver_id else _none(),
         )
+
+        if refund.ride_id:
+            clients = await clients_by_ride(
+                self.ride_client, {refund.ride_id: rider_profile}
+            )
+            rider_profile = clients[refund.ride_id]
 
         rider_name = "Unknown"
         rider_phone = None

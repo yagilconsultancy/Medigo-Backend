@@ -91,6 +91,14 @@ class RiderIssueRepository:
             "resolved_count": counts.get("resolved", 0),
         }
 
+    async def count_open(self) -> int:
+        result = await self.session.execute(
+            select(func.count()).where(
+                RiderIssue.status.in_(["open", "under_review"])
+            )
+        )
+        return result.scalar_one()
+
     async def add_note(self, note: RiderIssueNote) -> RiderIssueNote:
         self.session.add(note)
         await self.session.flush()

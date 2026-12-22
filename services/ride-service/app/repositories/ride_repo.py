@@ -1,13 +1,27 @@
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
+from typing import NamedTuple
 from uuid import UUID
 
-from sqlalchemy import Numeric, case, func, select, update
+from sqlalchemy import (
+    Date,
+    String,
+    and_,
+    case,
+    cast,
+    column,
+    func,
+    or_,
+    select,
+    update,
+)
+from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.ride import Ride
 from mediride_common.schemas.enums import RideStatus
 from app.config import settings
-from mediride_common.utils import start_of_local_day_utc, utc_now
+from mediride_common.utils import local_now, start_of_local_day_utc, utc_now
 
 
 ACTIVE_RIDE_STATUSES = [
@@ -17,6 +31,10 @@ ACTIVE_RIDE_STATUSES = [
     RideStatus.DRIVER_ARRIVED,
     RideStatus.IN_PROGRESS,
 ]
+
+# Approved by an admin and not cancelled or missed. A request that was never
+# paid for or approved is not a booking yet.
+BOOKED_RIDE_STATUSES = [*ACTIVE_RIDE_STATUSES, RideStatus.COMPLETED]
 
 ACTIVE_RIDE_STATUS_PRIORITY = {
     RideStatus.IN_PROGRESS: 5,
@@ -35,6 +53,31 @@ def _active_ride_priority_order():
         ),
         else_=0,
     ).desc()
+
+
+class RiderRef(NamedTuple):
+    rider_id: UUID
+    email: str | None = None
+
+
+def _rider_table(riders: list[RiderRef]):
+    return func.unnest(
+        cast([r.rider_id for r in riders], ARRAY(PGUUID(as_uuid=True))),
+        cast([r.email and r.email.lower() for r in riders], ARRAY(String)),
+    ).table_valued(
+        column("id", PGUUID(as_uuid=True)), column("email", String), name="riders"
+    ).render_derived()
+
+
+def _belongs_to(riders, admin_ids: list[UUID]):
+    """The rider booked it, or an admin booked it using the rider's email."""
+    return or_(
+        Ride.rider_id == riders.c.id,
+        and_(
+            Ride.rider_id.in_(admin_ids),
+            func.lower(Ride.passenger_email) == riders.c.email,
+        ),
+    )
 
 
 class RideRepository:
@@ -472,13 +515,21 @@ class RideRepository:
             "first_ride_date": first_ride_date.isoformat() if first_ride_date else None,
         }
 
-    async def get_rider_completed_rides(
-        self, rider_id: UUID, offset: int = 0, limit: int = 20
+    async def get_rider_booked_rides(
+        self,
+        rider: RiderRef,
+        admin_ids: list[UUID],
+        offset: int = 0,
+        limit: int = 20,
     ) -> tuple[list[Ride], int]:
-        base_query = select(Ride).where(
-            Ride.rider_id == rider_id,
-            Ride.status == RideStatus.COMPLETED,
-            Ride.deleted_at.is_(None),
+        riders = _rider_table([rider])
+        base_query = (
+            select(Ride)
+            .join(riders, _belongs_to(riders, admin_ids))
+            .where(
+                Ride.status.in_(BOOKED_RIDE_STATUSES),
+                Ride.deleted_at.is_(None),
+            )
         )
         count_result = await self.session.execute(
             select(func.count()).select_from(base_query.subquery())
@@ -486,79 +537,93 @@ class RideRepository:
         total = count_result.scalar_one()
 
         result = await self.session.execute(
-            base_query.order_by(Ride.dropoff_at.desc()).offset(offset).limit(limit)
+            base_query.order_by(Ride.scheduled_at.desc(), Ride.id)
+            .offset(offset)
+            .limit(limit)
         )
         return list(result.scalars().all()), total
 
-    async def get_batch_rider_activity(self, rider_ids: list[UUID]) -> dict:
-        if not rider_ids:
+    async def get_batch_rider_activity(
+        self, riders: list[RiderRef], admin_ids: list[UUID]
+    ) -> dict:
+        """Booking figures per rider for the back office rider pages.
+
+        Trips are counted from the day an admin approves them, by trip date.
+        Booking days are the separate days a rider booked on, so ten rides
+        booked in one sitting do not read as a daily customer.
+
+        Rides an admin booked with the rider's email count as the rider's own.
+        They are also listed, so payment-service can add what was paid for them.
+        """
+        if not riders:
             return {}
 
-        now = datetime.now(timezone.utc)
-        seven_days_ago = now - timedelta(days=7)
-        thirty_days_ago = now - timedelta(days=30)
-        current_month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-        prev_month_end = current_month_start - timedelta(seconds=1)
-        prev_month_start = prev_month_end.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-
-        base_conditions = [
-            Ride.rider_id.in_(rider_ids),
-            Ride.status == RideStatus.COMPLETED,
-            Ride.deleted_at.is_(None),
-        ]
-
-        # Last ride date per rider
-        last_ride_result = await self.session.execute(
-            select(Ride.rider_id, func.max(Ride.dropoff_at).label("last_ride"))
-            .where(*base_conditions)
-            .group_by(Ride.rider_id)
+        now = utc_now()
+        week_ago = now - timedelta(days=7)
+        month_ago = now - timedelta(days=30)
+        month_start = local_now(settings.DEFAULT_TIMEZONE).replace(
+            day=1, hour=0, minute=0, second=0, microsecond=0
         )
-        last_rides = {row.rider_id: row.last_ride for row in last_ride_result.all()}
+        next_month_start = (month_start + timedelta(days=32)).replace(day=1)
+        prev_month_start = (month_start - timedelta(days=1)).replace(day=1)
 
-        # Trips in last 7 days
-        trips_7d_result = await self.session.execute(
-            select(Ride.rider_id, func.count().label("cnt"))
-            .where(*base_conditions, Ride.dropoff_at >= seven_days_ago)
-            .group_by(Ride.rider_id)
+        table = _rider_table(riders)
+        booked = Ride.status.in_(BOOKED_RIDE_STATUSES)
+        past = and_(booked, Ride.scheduled_at <= now)
+        booked_on = cast(
+            func.timezone(settings.DEFAULT_TIMEZONE, Ride.created_at), Date
         )
-        trips_7d = {row.rider_id: row.cnt for row in trips_7d_result.all()}
+        booking_days = func.count(func.distinct(booked_on))
 
-        # Trips in last 30 days
-        trips_30d_result = await self.session.execute(
-            select(Ride.rider_id, func.count().label("cnt"))
-            .where(*base_conditions, Ride.dropoff_at >= thirty_days_ago)
-            .group_by(Ride.rider_id)
-        )
-        trips_30d = {row.rider_id: row.cnt for row in trips_30d_result.all()}
-
-        # Trips current month
-        trips_cm_result = await self.session.execute(
-            select(Ride.rider_id, func.count().label("cnt"))
-            .where(*base_conditions, Ride.dropoff_at >= current_month_start)
-            .group_by(Ride.rider_id)
-        )
-        trips_cm = {row.rider_id: row.cnt for row in trips_cm_result.all()}
-
-        # Trips previous month
-        trips_pm_result = await self.session.execute(
-            select(Ride.rider_id, func.count().label("cnt"))
-            .where(
-                *base_conditions,
-                Ride.dropoff_at >= prev_month_start,
-                Ride.dropoff_at <= prev_month_end,
+        result = await self.session.execute(
+            select(
+                table.c.id.label("rider_id"),
+                func.count().filter(booked).label("total_trips"),
+                func.max(Ride.scheduled_at).filter(past).label("last_ride_date"),
+                func.count()
+                .filter(past, Ride.scheduled_at >= week_ago)
+                .label("trips_last_7d"),
+                func.count()
+                .filter(past, Ride.scheduled_at >= month_ago)
+                .label("trips_last_30d"),
+                func.count()
+                .filter(
+                    booked,
+                    Ride.scheduled_at >= month_start,
+                    Ride.scheduled_at < next_month_start,
+                )
+                .label("trips_current_month"),
+                func.count()
+                .filter(
+                    booked,
+                    Ride.scheduled_at >= prev_month_start,
+                    Ride.scheduled_at < month_start,
+                )
+                .label("trips_prev_month"),
+                booking_days.filter(booked, Ride.created_at >= week_ago).label(
+                    "booking_days_7d"
+                ),
+                booking_days.filter(booked, Ride.created_at >= month_ago).label(
+                    "booking_days_30d"
+                ),
+                func.array_agg(Ride.id)
+                .filter(Ride.rider_id != table.c.id)
+                .label("admin_booked_ride_ids"),
             )
-            .group_by(Ride.rider_id)
+            .select_from(table)
+            .join(Ride, _belongs_to(table, admin_ids))
+            .where(Ride.deleted_at.is_(None))
+            .group_by(table.c.id)
         )
-        trips_pm = {row.rider_id: row.cnt for row in trips_pm_result.all()}
 
-        result = {}
-        for rid in rider_ids:
-            last_ride = last_rides.get(rid)
-            result[str(rid)] = {
-                "last_ride_date": last_ride.isoformat() if last_ride else None,
-                "trips_last_7d": trips_7d.get(rid, 0),
-                "trips_last_30d": trips_30d.get(rid, 0),
-                "trips_current_month": trips_cm.get(rid, 0),
-                "trips_prev_month": trips_pm.get(rid, 0),
-            }
-        return result
+        activity = {}
+        for row in result.mappings():
+            figures = dict(row)
+            rider_id = figures.pop("rider_id")
+            last_ride = figures["last_ride_date"]
+            figures["last_ride_date"] = last_ride.isoformat() if last_ride else None
+            figures["admin_booked_ride_ids"] = [
+                str(ride_id) for ride_id in figures["admin_booked_ride_ids"] or []
+            ]
+            activity[str(rider_id)] = figures
+        return activity

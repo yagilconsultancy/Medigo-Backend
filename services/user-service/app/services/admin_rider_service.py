@@ -9,7 +9,10 @@ from app.clients.payment_service_client import PaymentServiceClient
 from app.clients.ride_service_client import RideServiceClient
 from app.models.rider_issue import RiderIssue
 from app.models.rider_issue_note import RiderIssueNote
-from app.repositories.admin_rider_repo import AdminRiderRepository
+from app.repositories.admin_rider_repo import (
+    AdminRiderRepository,
+    effective_kyc_status,
+)
 from app.repositories.document_repo import DocumentRepository
 from app.repositories.rider_issue_repo import RiderIssueRepository
 from app.schemas.admin_rider import (
@@ -75,16 +78,17 @@ class AdminRiderService:
     # --- Helpers ---
 
     @staticmethod
-    def _classify_frequency(trips_7d: int, trips_30d: int) -> str:
-        if trips_7d >= 7:
+    def _classify_frequency(days_7d: int, days_30d: int) -> str:
+        """How often a rider books, from the days they booked on."""
+        if days_7d >= 5:
             return "Daily"
-        if trips_7d >= 4:
+        if days_7d >= 3:
             return "3-4x/week"
-        if trips_7d >= 2:
+        if days_7d >= 2:
             return "2x/week"
-        if trips_7d >= 1:
+        if days_7d >= 1:
             return "Weekly"
-        if trips_30d > 0:
+        if days_30d > 0:
             return "Irregular"
         return "Inactive"
 
@@ -95,6 +99,23 @@ class AdminRiderService:
         if current_month < prev_month - 1:
             return "Decreasing"
         return "Stable"
+
+    async def _load_activity(self, rider_id: UUID | None = None):
+        """Booking figures by rider id, for one rider or all, plus the admin ids."""
+        riders, admin_ids = await self.repo.get_rider_directory()
+        if rider_id:
+            riders = [r for r in riders if r["rider_id"] == str(rider_id)]
+        activity = await self.ride_client.get_batch_rider_activity(riders, admin_ids)
+        return riders, admin_ids, activity or {}
+
+    async def _load_spending(
+        self, rider_ids: list[UUID], activity: dict, admin_ids: list[UUID]
+    ) -> dict:
+        riders = {
+            str(rid): activity.get(str(rid), {}).get("admin_booked_ride_ids", [])
+            for rid in rider_ids
+        }
+        return await self.payment_client.get_batch_rider_spending(riders, admin_ids) or {}
 
     # --- All Riders ---
 
@@ -109,6 +130,11 @@ class AdminRiderService:
     ) -> AdminRiderListResponse:
         offset = (page - 1) * limit
 
+        _, admin_ids, activity_data = await self._load_activity()
+        repeat_rider_ids = {
+            UUID(rid) for rid, a in activity_data.items() if a["total_trips"] > 1
+        }
+
         # Get KPIs and riders in sequence (same DB session)
         kpis_data = await self.repo.get_rider_kpis()
         riders_data, total = await self.repo.list_riders_for_admin(
@@ -118,25 +144,23 @@ class AdminRiderService:
             sort_by=sort_by,
             offset=offset,
             limit=limit,
+            repeat_rider_ids=repeat_rider_ids,
         )
 
         # Get open ticket counts
         rider_ids = [r["user_id"] for r in riders_data]
         ticket_counts = await self.issue_repo.count_open_batch(rider_ids) if rider_ids else {}
 
-        # Get batch activity from ride-service for frequency
-        activity_data = await self.ride_client.get_batch_rider_activity(rider_ids) if rider_ids else {}
-        activity_data = activity_data or {}
+        total_open_tickets = await self.issue_repo.count_open()
 
-        total_open_tickets = sum(ticket_counts.values())
+        spending = {}
+        if rider_ids:
+            spending = await self._load_spending(rider_ids, activity_data, admin_ids)
 
         riders = []
         for r in riders_data:
             rid_str = str(r["user_id"])
             activity = activity_data.get(rid_str, {})
-            trips_7d = activity.get("trips_last_7d", 0)
-            trips_30d = activity.get("trips_last_30d", 0)
-            total_trips = activity.get("trips_current_month", 0) + activity.get("trips_prev_month", 0)
 
             riders.append(AdminRiderListItem(
                 user_id=r["user_id"],
@@ -146,9 +170,12 @@ class AdminRiderService:
                 phone=r.get("phone"),
                 avatar_url=r.get("avatar_url"),
                 joined_at=r.get("joined_at"),
-                total_trips=total_trips,
-                total_spent=0.0,
-                frequency=self._classify_frequency(trips_7d, trips_30d),
+                total_trips=activity.get("total_trips", 0),
+                total_spent=spending.get(rid_str, {}).get("total_spent", 0.0),
+                frequency=self._classify_frequency(
+                    activity.get("booking_days_7d", 0),
+                    activity.get("booking_days_30d", 0),
+                ),
                 open_tickets=ticket_counts.get(r["user_id"], 0),
                 status=r["status"],
                 kyc_status=r.get("kyc_status", KYCStatus.NOT_STARTED),
@@ -176,19 +203,23 @@ class AdminRiderService:
             raise ValueError("Rider not found")
 
         # Cross-service enrichment in parallel
-        ride_stats_task = self.ride_client.get_rider_stats(rider_id)
-        payment_methods_task = self.payment_client.get_rider_payment_methods(rider_id)
-        ride_stats, payment_methods = await asyncio.gather(
-            ride_stats_task, payment_methods_task
+        _, admin_ids, activity = await self._load_activity(rider_id)
+        spending, payment_methods = await asyncio.gather(
+            self._load_spending([rider_id], activity, admin_ids),
+            self.payment_client.get_rider_payment_methods(rider_id),
+        )
+        total_rides = activity.get(str(rider_id), {}).get("total_trips", 0)
+        paid = spending.get(str(rider_id), {})
+        total_spent = paid.get("total_spent", 0.0)
+        paid_trips = paid.get("paid_trips", 0)
+        trip_stats = RiderTripStats(
+            total_rides=total_rides,
+            total_spent=total_spent,
+            avg_cost=round(total_spent / paid_trips, 2) if paid_trips else 0.0,
         )
 
-        trip_stats = RiderTripStats()
-        if ride_stats:
-            trip_stats = RiderTripStats(
-                total_rides=ride_stats.get("total_trips", 0),
-                total_spent=ride_stats.get("total_spent", 0.0),
-                avg_cost=ride_stats.get("avg_cost", 0.0),
-            )
+        kyc = _to_kyc_info(detail.get("kyc"))
+        kyc.kyc_status = effective_kyc_status(kyc.kyc_status, total_rides > 1)
 
         ec_list = [
             RiderEmergencyContactInfo(**ec)
@@ -239,7 +270,7 @@ class AdminRiderService:
             trip_stats=trip_stats,
             emergency_contacts=ec_list,
             payment_methods=pm_list,
-            kyc=_to_kyc_info(detail.get("kyc")),
+            kyc=kyc,
             documents=doc_list,
         )
 
@@ -410,23 +441,18 @@ class AdminRiderService:
         limit: int = 20,
     ) -> tuple[list[AdminRiderProfileCard], int]:
         offset = (page - 1) * limit
-        riders_data, total = await self.repo.get_rider_ids(offset, limit)
+        riders_data, total = await self.repo.get_rider_ids(offset, limit, search)
 
         if not riders_data:
             return [], total
 
-        rider_ids = [r["user_id"] for r in riders_data]
-
-        # Parallel cross-service calls
-        activity_task = self.ride_client.get_batch_rider_activity(rider_ids)
-        activity_data = await activity_task
-        activity_data = activity_data or {}
+        _, _, activity_data = await self._load_activity()
 
         profiles = []
         for r in riders_data:
             rid_str = str(r["user_id"])
             activity = activity_data.get(rid_str, {})
-            total_rides = activity.get("trips_current_month", 0) + activity.get("trips_prev_month", 0)
+            total_rides = activity.get("total_trips", 0)
             last_ride_str = activity.get("last_ride_date")
             last_ride = datetime.fromisoformat(last_ride_str) if last_ride_str else None
 
@@ -471,35 +497,29 @@ class AdminRiderService:
                 total_pages=0,
             )
 
-        rider_ids = [r["user_id"] for r in riders_data]
-        activity_data = await self.ride_client.get_batch_rider_activity(rider_ids)
-        activity_data = activity_data or {}
-
-        daily_active = 0
-        inactive_30 = 0
-        total_trips_week = 0
+        # The cards cover every rider, not just the ones on this page.
+        all_riders, _, activity_data = await self._load_activity()
+        figures = [activity_data.get(r["rider_id"], {}) for r in all_riders]
+        daily_active = sum(f.get("trips_last_7d", 0) >= 1 for f in figures)
+        inactive_30 = sum(f.get("trips_last_30d", 0) == 0 for f in figures)
+        total_trips_week = sum(f.get("trips_last_7d", 0) for f in figures)
 
         items = []
         for r in riders_data:
             rid_str = str(r["user_id"])
             activity = activity_data.get(rid_str, {})
-            trips_7d = activity.get("trips_last_7d", 0)
             trips_30d = activity.get("trips_last_30d", 0)
             trips_cm = activity.get("trips_current_month", 0)
             trips_pm = activity.get("trips_prev_month", 0)
             last_ride_str = activity.get("last_ride_date")
             last_seen = datetime.fromisoformat(last_ride_str) if last_ride_str else None
 
-            frequency = self._classify_frequency(trips_7d, trips_30d)
+            frequency = self._classify_frequency(
+                activity.get("booking_days_7d", 0),
+                activity.get("booking_days_30d", 0),
+            )
             trend = self._classify_trend(trips_cm, trips_pm)
             avg_per_week = round(trips_30d / 4.3, 1) if trips_30d > 0 else 0.0
-
-            if trips_7d >= 1:
-                daily_active += 1
-            if trips_30d == 0:
-                inactive_30 += 1
-
-            total_trips_week += trips_7d
 
             items.append(AdminRiderActivityItem(
                 user_id=r["user_id"],
@@ -514,7 +534,7 @@ class AdminRiderService:
                 status=r["status"],
             ))
 
-        rider_count = len(riders_data)
+        rider_count = len(all_riders)
         avg_trips = round(total_trips_week / rider_count, 1) if rider_count > 0 else 0.0
 
         return AdminRiderActivityResponse(
@@ -535,7 +555,11 @@ class AdminRiderService:
     async def get_rider_rides(
         self, rider_id: UUID, page: int = 1, limit: int = 20
     ) -> dict:
-        result = await self.ride_client.get_rider_rides(rider_id, page=page, limit=limit)
+        riders, admin_ids = await self.repo.get_rider_directory()
+        rider = next((r for r in riders if r["rider_id"] == str(rider_id)), None)
+        result = rider and await self.ride_client.get_rider_rides(
+            rider, admin_ids, page=page, limit=limit
+        )
         return result or {"rides": [], "total": 0}
 
     # --- Issues ---
